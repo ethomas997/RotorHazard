@@ -468,6 +468,52 @@ class ServerTest(unittest.TestCase):
             announce.assert_not_called()
             self.assertEqual(race.race_status, RaceStatus.READY)
 
+    def test_scheduled_stage_cancel_before_first_tone(self):
+        self._restore_race_after()
+        race = server.RaceContext.race
+        config = server.RaceContext.serverconfig.config['GENERAL']
+        for wait_secs, announced in ((0.2, False), (1.7, True)):
+            with self.subTest(announced=announced), mock.patch.dict(config, {'SYNC_LEADTIME_SECS': 0.5}), \
+                    mock.patch.object(race, 'announce_stage') as announce:
+                race.schedule(2)
+                race.check_scheduled_race(race.scheduled_time - 2)
+                gevent.sleep(wait_secs)
+                self.assertEqual(announce.called, announced)
+                self.assertEqual(race.race_status, RaceStatus.STAGING)
+                race.schedule(None)
+                self.assertEqual(race.race_status, RaceStatus.READY)
+                gevent.sleep(2 - wait_secs)
+                self.assertEqual(announce.called, announced)
+                self.assertEqual(race.race_status, RaceStatus.READY)
+
+    def test_scheduled_stage_cancel_during_setup(self):
+        self._restore_race_after()
+        race = server.RaceContext.race
+        # setup steps before and after the race status changes to staging
+        for obj, name in ((server.RaceContext.interface, 'set_all_frequencies'), (race, 'init_node_finished_flags')):
+            orig_fn = getattr(obj, name)
+            def slow_step(*args, **kwargs):
+                gevent.sleep(0.6)
+                return orig_fn(*args, **kwargs)
+            with self.subTest(step=name), mock.patch.object(obj, name, slow_step), \
+                    mock.patch.object(race, 'announce_stage') as announce, \
+                    mock.patch.object(server.RaceContext.interface, 'set_race_status') as set_status:
+                race.schedule(2)
+                gevent.spawn_later(0.3, race.schedule, None)
+                race.check_scheduled_race(race.scheduled_time - 2)
+                self.assertEqual(set_status.call_args.args[0], RaceStatus.READY)
+                self.assertEqual(race.race_status, RaceStatus.READY)
+                gevent.sleep(1.8)
+                announce.assert_not_called()
+                self.assertEqual(race.race_status, RaceStatus.READY)
+
+    def test_cancel_schedule_leaves_manual_staging(self):
+        self._restore_race_after()
+        race = server.RaceContext.race
+        race.stage()
+        race.schedule(None)
+        self.assertEqual(race.race_status, RaceStatus.STAGING)
+
     def test_scheduled_stage_waits_for_unfinished_race(self):
         race = server.RaceContext.race
         with mock.patch.object(race, 'stage') as stage, \

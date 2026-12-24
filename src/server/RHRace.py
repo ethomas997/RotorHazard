@@ -62,6 +62,7 @@ class RHRace():
         self.scheduled = False # Whether to start a race when time
         self.scheduled_time = 0 # Start race when time reaches this value
         self.scheduler_forcing_save = False # Scheduler will force race status to ready by saving active race if needed
+        self.scheduled_cancel_until = 0 # Scheduled race being staged may be canceled before this time
         self.start_token = False # Check start thread matches correct stage sequence
         self.staging_tones = 0 # number of staging tones to play before race start
         # status
@@ -130,7 +131,10 @@ class RHRace():
                 SCHEDULED_SETUP_MARGIN_SECS) if ready else 0
         if time_now >= self.scheduled_time - lead:
             self.scheduled = False
+            self.scheduled_cancel_until = float('inf') if ready else 0  # cancelable throughout setup
             self.stage(from_scheduler=True, scheduled_stage_time=self.scheduled_time if ready else None)
+            if self.race_status != RaceStatus.STAGING:  # staging was rejected or canceled
+                self.scheduled_cancel_until = 0
 
     @catchLogExceptionsWrapper
     def stage(self, data=None, immediate=False, from_scheduler=False, scheduled_stage_time=None):
@@ -359,6 +363,16 @@ class RHRace():
                 self.start_time_epoch_ms = self._racecontext.serverstate.monotonic_to_epoch_millis(self.start_time_monotonic)
                 self.start_token = random.random()
                 self.staging_tones = int(staging_tones)
+
+                if scheduled_stage_time is not None:
+                    if not self.scheduled_cancel_until:  # canceled or stopped during the setup above
+                        logger.info("Canceling staging: Scheduled race was canceled")
+                        if self.race_status == RaceStatus.STAGING:
+                            self.stop()
+                        else:
+                            self._racecontext.interface.set_race_status(self.race_status)
+                        return
+                    self.scheduled_cancel_until = self.stage_time_monotonic
 
                 # Announce staging with final parameters
                 eventPayload = {
@@ -593,6 +607,7 @@ class RHRace():
     @catchLogExceptionsWrapper
     def stop(self, doSave=False):
         '''Stops the race and stops registering laps.'''
+        self.scheduled_cancel_until = 0
         with self._racecontext.rhdata.get_db_session_handle():  # make sure DB session/connection is cleaned up
             if self._racecontext.cluster:
                 self._racecontext.cluster.emitToSplits('stop_race')
@@ -1647,9 +1662,13 @@ class RHRace():
 
                 logger.info("Scheduling race in {0:01d}:{1:02d}".format(int(m), int(s)))
             else:
-                if self.scheduled:
+                staging_flag = monotonic() < self.scheduled_cancel_until  # scheduled race is already being staged
+                if self.scheduled or staging_flag:
                     self.scheduled = False
                     self.scheduler_forcing_save = False
+                    self.scheduled_cancel_until = 0
+                    if staging_flag and self.race_status == RaceStatus.STAGING:
+                        self.stop()
                     self._racecontext.events.trigger(Evt.RACE_SCHEDULE_CANCEL, {
                         'heat_id': self.current_heat,
                         })

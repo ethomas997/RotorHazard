@@ -1653,7 +1653,7 @@ Schedule race with a relative future time offset. Fails if `race.status` is not 
 - `minutes` _(optional)_: minutes ahead to schedule race
 - `force_save` _(optional)_: if `True` and active race is stopped at scheduled time, save and stage race
 
-The offset targets the first staging tone, or race start when the format has no staging delay. For a ready race, preparation begins up to `SYNC_LEADTIME_SECS` plus 3 seconds before that target. Once staging begins, use `race.stop()` to abort. The race format still determines any fixed or random delay before race start.
+The offset targets the first staging tone, or race start when the format has no staging delay. For a ready race, preparation begins up to `SYNC_LEADTIME_SECS` plus 3 seconds before that target. The schedule can be canceled until that target; after that, use `race.stop()` to abort. The race format still determines any fixed or random delay before race start.
 
 #### race.stage()
 Begin race staging sequence. May fail if `race.status` is not `READY`. No return value.
