@@ -42,7 +42,7 @@ from Node import Node
 from RHUI import UIField, UIFieldType
 from eventmanager import Evt
 from Database import LapSource
-from RHRace import RaceStatus, crossings_from_laps
+from RHRace import RaceStatus, RacingMode, StartBehavior, WinCondition, WinStatus, crossings_from_laps
 import frequencies
 import calibration
 
@@ -1178,6 +1178,8 @@ class ServerTest(unittest.TestCase):
     def start_race_with_lap(self):
         '''Running race with seat 0 at EnterAt/ExitAt 120/115, one lap at 35 s and the three-pass history.'''
         race = server.RaceContext.race
+        race.runSelfCalibrate = lambda: None  # keep the server's own cycle from changing the laps
+        self.addCleanup(vars(race).pop, 'runSelfCalibrate', None)
         race.stage(immediate=True)
         for _ in range(100):
             if race.race_status == RaceStatus.RACING:
@@ -1350,7 +1352,7 @@ class ServerTest(unittest.TestCase):
         node.history_values, node.history_times = [value for value, _ in history], [time for _, time in history]
         node.self_calibrating = True
         for _ in range(cycles):
-            race.runSelfCalibrate()
+            type(race).runSelfCalibrate(race)
         node.self_calibrating = False
         return [(round(lap.lap_time_stamp / 1000), lap.deleted) for lap in race.node_laps[0]]
 
@@ -1445,6 +1447,72 @@ class ServerTest(unittest.TestCase):
 
         gevent.sleep(1)  # let the result cache rebuilds finish
         server.RHAPI.db.races_clear()  # a saved race would block the heat/pilot delete tests
+
+    def start_two_pilot_race(self, seat_0_secs, seat_1_secs, **format_args):
+        '''Running race with node laps at the given seconds for the pilots 'A' and 'B' in seats 0 and 1.'''
+        pilots = [server.RHAPI.db.pilot_add(name=name, callsign=name, team=name) for name in ('A', 'B')]
+        heat = server.RHAPI.db.heat_add()
+        for slot, pilot in zip(server.RHAPI.db.slots_by_heat(heat.id), pilots):
+            server.RHAPI.db.slot_alter(slot.id, pilot=pilot.id)
+        server.RHAPI.race.raceformat = server.RHAPI.db.raceformat_add(name='two pilots', **format_args).id
+        server.RHAPI.race.heat = heat.id
+        race, node = self.start_race_with_lap()
+        race.node_laps[0] = []
+        for secs, seat in sorted([(secs, 0) for secs in seat_0_secs] + [(secs, 1) for secs in seat_1_secs]):
+            race.add_lap(server.RaceContext.interface.nodes[seat], race.start_time_monotonic + secs, LapSource.REALTIME)
+            gevent.sleep(0.1)  # let the pass processing finish
+        return race, node
+
+    def test_self_calibrate_rechecks_winner(self):
+        self._restore_race_after()
+        wins = []
+        server.RHAPI.events.on(Evt.RACE_WIN, lambda args: wins.append(args['node_index']), name='test_winner_listener', priority=50)
+        self.addCleanup(server.RHAPI.events.off, Evt.RACE_WIN, 'test_winner_listener')
+        def state(race, node, history_secs=90):
+            laps = [secs for secs, _ in self.self_calibrate(race, node, history_secs)]
+            gevent.sleep(0.2)
+            return laps, race.win_status, race.race_winner_name
+        first_to = {'unlimited_time': 1, 'win_condition': WinCondition.FIRST_TO_LAP_X}
+        end_race = lambda race: (race.stop(), race.discard_laps())
+
+        # a winning lap the node missed
+        race, node = self.start_two_pilot_race((5, 35), (6, 40), number_laps_win=2, **first_to)
+        self.assertEqual(race.win_status, WinStatus.NONE)
+        self.assertEqual(state(race, node), ([5, 35, 65], WinStatus.DECLARED, 'A'))
+        self.assertEqual(state(race, node), ([5, 35, 65], WinStatus.DECLARED, 'A'))
+        self.assertEqual(wins, [0])
+        end_race(race)
+
+        # a win from a false lap
+        race, node = self.start_two_pilot_race((5, 20, 35), (6, 40), number_laps_win=2, **first_to)
+        self.assertEqual(race.race_winner_name, 'A')
+        self.assertEqual(state(race, node, 50), ([5, 35], WinStatus.NONE, ''))
+        end_race(race)
+
+        # laps after the finish do not count, whether or not the race starts on the first lap
+        for number_laps_win, start_behavior in ((1, StartBehavior.HOLESHOT), (2, StartBehavior.FIRST_LAP)):
+            race, node = self.start_two_pilot_race((5, 20, 35, 65), (6, 18), number_laps_win=number_laps_win,
+                                                   start_behavior=start_behavior, **first_to)
+            self.assertEqual(race.race_winner_name, 'B')
+            self.assertEqual(state(race, node), ([5, 35], WinStatus.DECLARED, 'B'))
+            self.assertTrue(race.get_node_finished_flag(0))
+            end_race(race)
+
+        # nor do laps after the win in a team race
+        race, node = self.start_two_pilot_race((5, 35, 65), (6, 18), number_laps_win=1,
+                                               team_racing_mode=RacingMode.TEAM_ENABLED, **first_to)
+        self.assertEqual((race.win_status, race.race_winner_name), (WinStatus.DECLARED, 'Team B'))
+        self.self_calibrate(race, node)
+        gevent.sleep(0.2)
+        self.assertEqual([len(race.get_active_laps()[seat]) for seat in (0, 1)], [1, 2])
+        self.assertEqual(race.race_winner_name, 'Team B')
+        end_race(race)
+
+        # a final lap the node missed after the race time
+        race, node = self.start_two_pilot_race((5, 35), (6, 40, 72), unlimited_time=0, race_time_sec=60,
+                                               win_condition=WinCondition.MOST_PROGRESS)
+        self.assertEqual(race.win_status, WinStatus.NONE)
+        self.assertEqual(state(race, node), ([5, 35, 65], WinStatus.DECLARED, 'A'))
 
     def test_auto_adjust_keeps_final_lap(self):
         self._restore_race_after()

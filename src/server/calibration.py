@@ -89,6 +89,13 @@ def _replacement_laps(suggested_laps, current_laps):
              for lap in current_laps if _lap_value(lap, 'source') in (LapSource.MANUAL, LapSource.API)]
     return _with_lap_times(laps)
 
+def _laps_changed(old_laps, new_laps):
+    '''True if a counted lap was added or removed.'''
+    old, new = (sorted(_lap_value(lap, 'lap_time_stamp') for lap in laps if not _lap_value(lap, 'deleted'))
+                for laps in (old_laps, new_laps))
+    match_ms = AUTO_CAL['HOLESHOT_MATCH_S'] * 1000
+    return len(old) != len(new) or any(abs(a - b) > match_ms for a, b in zip(old, new))
+
 def _adjust_result(enter_at, exit_at, mode, laps, previous_count, recovered_laps=()):
     lap_count = _count_active(laps)
     return AdjustResult(enter_at, exit_at, mode, lap_count, lap_count - previous_count, list(recovered_laps))
@@ -458,7 +465,7 @@ class Calibration:
         if self_calibrating and race.race_status == RaceStatus.RACING:
             laps = self._self_calibrated_laps(seat_index, suggestion.laps)
             self._set_levels_after_crossing(seat_index, enter_at, exit_at)
-            race.replace_laps({'seat': seat_index, 'laps': laps})
+            race.replace_laps({'seat': seat_index, 'laps': laps}, update_race_state=_laps_changed(current_laps, laps))
             return True, None
         elif race.race_status == RaceStatus.RACING:
             previous_count = _count_active(current_laps)

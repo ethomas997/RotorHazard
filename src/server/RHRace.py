@@ -544,6 +544,9 @@ class RHRace():
                                                                                      self.start_time_formatted))
 
     def runSelfCalibrate(self):
+        # laps after the win do not count in a team or co-op race
+        if self.format and self.format.team_racing_mode != RacingMode.INDIVIDUAL and self.win_status == WinStatus.DECLARED:
+            return
         for n_idx, node in enumerate(self._racecontext.interface.nodes):
             if node.self_calibrating:
                 result, reason = self._racecontext.calibration.auto_adjust_seat(n_idx, self_calibrating=True)
@@ -1405,19 +1408,25 @@ class RHRace():
                 self._racecontext.rhui.emit_current_laps() # Race page, update web client
                 self._racecontext.rhui.emit_current_leaderboard() # Race page, update web client
 
-    def replace_laps(self, data):
+    def replace_laps(self, data, update_race_state=False):
+        '''Replace a seat's laps; with 'update_race_state' the pilot-finished flag, winner and leader are also updated.'''
         node = data['seat']
         lap_objs = crossings_from_laps(data['laps'], self._racecontext.serverconfig.get_item('UI', 'timeFormat'))
         self.node_laps[node] = lap_objs
+        if update_race_state:
+            self.recheck_pilot_finished(node)
 
         with self._racecontext.rhdata.get_db_session_handle():
             self._racecontext.rhdata.repair_lapSplits(node, [lap.lap_time_stamp for lap in lap_objs if not lap.deleted])
 
         self.clear_lap_results()
-        self.clear_results()
-
-        self._racecontext.rhui.emit_current_leaderboard()
-        self._racecontext.rhui.emit_current_laps()
+        if update_race_state:
+            self.pass_invoke_func_queue_obj.waitForQueueEmpty()  # wait until any active pass-record processing is finished
+            self.recheck_race_state('replaced laps')
+        else:
+            self.clear_results()
+            self._racecontext.rhui.emit_current_leaderboard()
+            self._racecontext.rhui.emit_current_laps()
 
         self._racecontext.events.trigger(Evt.RACE_LAPS_REPLACE, {
             'seat': node,
@@ -1489,17 +1498,7 @@ class RHRace():
 
             self.calc_lap_times(node_index, lap_index)
 
-            # recheck if pilot finished, marking later laps late
-            race_format = self.format
-            if race_format:
-                self.set_node_finished_flag(node_index, False)
-                for lap in laps:
-                    if lap.deleted:
-                        continue
-                    lap.late_lap = self.get_node_finished_flag(node_index)
-                    if race_format.unlimited_time == 0 and lap.lap_time_stamp > (race_format.race_time_sec * 1000) or \
-                        (race_format.win_condition == WinCondition.FIRST_TO_LAP_X and lap.lap_number >= race_format.number_laps_win):
-                        self.set_node_finished_flag(node_index)
+            self.recheck_pilot_finished(node_index)
 
             try:  # move later splits up to match renumbered laps
                 if lap_obj.lap_number is not None:
@@ -1515,23 +1514,41 @@ class RHRace():
             logger.info('Inserted lap: Node {0} LapIndex {1} TimeStamp {2}'.format(node_index+1, lap_index, lap_time_stamp))
 
             if update_race_state:
-                self.clear_results()
-                self.get_results()  # update leaderboard before checking possible updated winner/leader
-                self.check_win_condition(deletedLap=True)  # handle possible change in win status
-
-                # handle possible change in race leader
-                if self.format and self.format.team_racing_mode == RacingMode.INDIVIDUAL:
-                    leader_pilot_id = Results.get_leading_pilot_id(self, self._racecontext.interface, True)
-                    if leader_pilot_id != RHUtils.PILOT_ID_NONE:
-                        self._racecontext.rhui.emit_phonetic_leader(leader_pilot_id)
-                        leader_pilot_obj = self._racecontext.rhdata.get_pilot(leader_pilot_id)
-                        if leader_pilot_obj:
-                            logger.info('Pilot {} is leading (after inserted lap)'.format(leader_pilot_obj.callsign))
-
-                self._racecontext.rhui.emit_current_laps() # Race page, update web client
-                self._racecontext.rhui.emit_current_leaderboard() # Race page, update web client
+                self.recheck_race_state('inserted lap')
 
             return lap_index
+
+    def recheck_pilot_finished(self, node_index):
+        '''Set the seat's finished flag from its laps, marking the laps after the finish late.'''
+        race_format = self.format
+        if race_format:
+            finish_lap = race_format.number_laps_win - (1 if race_format.start_behavior == StartBehavior.FIRST_LAP else 0)
+            self.set_node_finished_flag(node_index, False)
+            for lap in self.node_laps[node_index]:
+                if lap.deleted:
+                    continue
+                lap.late_lap = self.get_node_finished_flag(node_index)
+                if race_format.unlimited_time == 0 and lap.lap_time_stamp > (race_format.race_time_sec * 1000) or \
+                    (race_format.win_condition == WinCondition.FIRST_TO_LAP_X and lap.lap_number >= finish_lap):
+                    self.set_node_finished_flag(node_index)
+
+    def recheck_race_state(self, change_desc):
+        '''Update the results, winner and leader after a change to the laps.'''
+        self.clear_results()
+        self.get_results()  # update leaderboard before checking possible updated winner/leader
+        self.check_win_condition(deletedLap=True)  # handle possible change in win status
+
+        # handle possible change in race leader
+        if self.format and self.format.team_racing_mode == RacingMode.INDIVIDUAL:
+            leader_pilot_id = Results.get_leading_pilot_id(self, self._racecontext.interface, True)
+            if leader_pilot_id != RHUtils.PILOT_ID_NONE:
+                self._racecontext.rhui.emit_phonetic_leader(leader_pilot_id)
+                leader_pilot_obj = self._racecontext.rhdata.get_pilot(leader_pilot_id)
+                if leader_pilot_obj:
+                    logger.info('Pilot {} is leading (after {})'.format(leader_pilot_obj.callsign, change_desc))
+
+        self._racecontext.rhui.emit_current_laps() # Race page, update web client
+        self._racecontext.rhui.emit_current_leaderboard() # Race page, update web client
 
     @catchLogExceptionsWrapper
     def calc_lap_times(self, node_index, start_index=0):
