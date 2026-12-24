@@ -24,6 +24,7 @@ APP.app_context().push()
 logger = logging.getLogger(__name__)
 
 RACE_CLOCK_CALLOUT_THRESHOLDS = (60, 30, 10, 5, 4, 3, 2, 1, 0)
+SCHEDULED_SETUP_MARGIN_SECS = 3.0  # time allowed for staging setup before a scheduled race
 
 @dataclass
 class Crossing(dict):
@@ -125,7 +126,8 @@ class RHRace():
 
         # Never force a save or reject an unfinished race ahead of the deadline.
         ready = self.race_status == RaceStatus.READY
-        lead = float(self._racecontext.serverconfig.get_item('GENERAL', 'SYNC_LEADTIME_SECS')) if ready else 0
+        lead = (float(self._racecontext.serverconfig.get_item('GENERAL', 'SYNC_LEADTIME_SECS')) +
+                SCHEDULED_SETUP_MARGIN_SECS) if ready else 0
         if time_now >= self.scheduled_time - lead:
             self.scheduled = False
             self.stage(from_scheduler=True, scheduled_stage_time=self.scheduled_time if ready else None)
@@ -347,11 +349,10 @@ class RHRace():
                         if staging_random_ms % 1000:
                             staging_tones += 1
 
-                    if scheduled_stage_time is None:
-                        self.stage_time_monotonic = monotonic() + stage_signal_leadtime
-                    else:
-                        # Setup has already consumed part of the lead. Never backdate a late start.
-                        self.stage_time_monotonic = max(monotonic(), scheduled_stage_time)
+                    self.stage_time_monotonic = monotonic() + stage_signal_leadtime
+                    if scheduled_stage_time is not None:
+                        # uses the scheduled time while it is at least the full lead time ahead
+                        self.stage_time_monotonic = max(self.stage_time_monotonic, scheduled_stage_time)
                     self.start_time_monotonic = self.stage_time_monotonic + (staging_total_ms / 1000 )
 
                 self.start_time_epoch_ms = self._racecontext.serverstate.monotonic_to_epoch_millis(self.start_time_monotonic)

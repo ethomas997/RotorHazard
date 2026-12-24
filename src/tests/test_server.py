@@ -45,6 +45,7 @@ from Database import LapSource
 from RHRace import RaceStatus
 import frequencies
 import calibration
+import RHRace
 
 def three_pass_trace(start):
     '''RSSI history with clean gate passes at 5, 35 and 65 s over a flat noise floor.'''
@@ -408,16 +409,31 @@ class ServerTest(unittest.TestCase):
         config = server.RaceContext.serverconfig.config['GENERAL']
         with mock.patch.dict(config, {'SYNC_LEADTIME_SECS': 5}), \
                 mock.patch.multiple(race.format, staging_fixed_tones=2, start_delay_min_ms=500, start_delay_max_ms=0):
-            race.schedule(8)
+            race.schedule(20)
             target = race.scheduled_time
-            race.check_scheduled_race(target - 5.1)
+            race.check_scheduled_race(target - 5 - RHRace.SCHEDULED_SETUP_MARGIN_SECS - 0.1)
             self.assertTrue(race.scheduled)
-            # Simulate a heartbeat arriving partway through the lead window.
-            with mock.patch('RHRace.monotonic', return_value=target - 4):
-                race.check_scheduled_race(target - 4)
+            # Simulate a heartbeat arriving partway through the setup margin.
+            with mock.patch('RHRace.monotonic', return_value=target - 6):
+                race.check_scheduled_race(target - 6)
             self.assertFalse(race.scheduled)
             self.assertEqual(race.stage_time_monotonic, target)
             self.assertEqual(race.start_time_monotonic, target + 1.5)
+
+    def test_scheduled_stage_slow_setup_keeps_lead(self):
+        self._restore_race_after()
+        race = server.RaceContext.race
+        config = server.RaceContext.serverconfig.config['GENERAL']
+        with mock.patch.dict(config, {'SYNC_LEADTIME_SECS': 5}), \
+                mock.patch.multiple(race.format, staging_fixed_tones=2, start_delay_min_ms=500, start_delay_max_ms=0):
+            race.schedule(20)
+            target = race.scheduled_time
+            # Simulate setup finishing 1 s before the target, after the margin has run out.
+            with mock.patch('RHRace.monotonic', return_value=target - 1):
+                race.check_scheduled_race(target - 8)
+            self.assertFalse(race.scheduled)
+            self.assertEqual(race.stage_time_monotonic, target + 4)
+            self.assertEqual(race.start_time_monotonic, target + 5.5)
 
     def test_scheduled_stage_waits_for_unfinished_race(self):
         race = server.RaceContext.race
