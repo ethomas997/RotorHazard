@@ -44,6 +44,7 @@ from eventmanager import Evt
 from Database import LapSource
 from RHRace import RaceStatus, RacingMode, StartBehavior, WinCondition, WinStatus, crossings_from_laps
 import frequencies
+import RHUtils
 import calibration
 
 def three_pass_trace(start):
@@ -1355,6 +1356,48 @@ class ServerTest(unittest.TestCase):
             type(race).runSelfCalibrate(race)
         node.self_calibrating = False
         return [(round(lap.lap_time_stamp / 1000), lap.deleted) for lap in race.node_laps[0]]
+
+    def test_self_calibrate_only_when_needed(self):
+        self._restore_race_after()
+        cal = server.RaceContext.calibration
+        config = server.RaceContext.serverconfig
+        self.addCleanup(config.set_item, 'TIMING', 'calibrationMode', config.get_item_int('TIMING', 'calibrationMode'))
+        self.auto_adjust_heat()  # with a pilot in seat 0 only
+        race = server.RaceContext.race
+
+        def choose_levels(recommend):
+            levels = {'enter_at_level': 90, 'exit_at_level': 80, 'recommend_recalibrate': recommend}
+            with mock.patch.object(cal, 'find_best_calibration_values', return_value=levels):
+                cal.auto_calibrate()
+
+        def seats(mode):
+            config.set_item('TIMING', 'calibrationMode', mode)
+            with mock.patch.object(cal, 'auto_adjust_seat', return_value=(None, None)) as adjust:
+                type(race).runSelfCalibrate(race)
+            return [call.args[0] for call in adjust.call_args_list]
+
+        # when recommended, still on for a rerun of the heat
+        choose_levels(True)
+        self.start_race_with_lap()
+        self.assertEqual(seats(1), [0])
+        race.stop()
+        race.discard_laps()
+        self.start_race_with_lap()
+        self.assertEqual(seats(1), [0])
+        self.assertEqual((seats(0), seats(2)), ([], []))
+
+        # off when the next levels need no recalibration, unless always on
+        choose_levels(False)
+        self.assertEqual(seats(1), [])
+        self.assertEqual(seats(3), [0])
+
+        # practice mode
+        race.stop()
+        race.discard_laps()
+        choose_levels(True)
+        race.set_heat(RHUtils.HEAT_ID_NONE, silent=True)
+        self.assertEqual(seats(1), [])
+        self.assertEqual(seats(3), list(range(race.num_nodes)))
 
     def test_self_calibrate_keeps_deleted_laps(self):
         self._restore_race_after()

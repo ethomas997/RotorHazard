@@ -330,10 +330,6 @@ class RHRace():
                 self._racecontext.rhui.emit_current_leaderboard() # Race page, blank leaderboard to the web client
                 self._racecontext.rhui.emit_race_status()
 
-                if self._racecontext.serverconfig.get_item_int('TIMING', 'calibrationMode') in [3]:
-                    for node in self._racecontext.interface.nodes:
-                        node.self_calibrating = True
-
                 assigned_start_ok_flag = False
                 hide_stage_timer = False
                 stage_signal_leadtime = float(self._racecontext.serverconfig.get_item('GENERAL', 'SYNC_LEADTIME_SECS'))
@@ -544,11 +540,20 @@ class RHRace():
                                                                                      self.start_time_formatted))
 
     def runSelfCalibrate(self):
+        calibration_mode = self._racecontext.serverconfig.get_item_int('TIMING', 'calibrationMode')
+        if calibration_mode not in [1, 3]:
+            return
         # laps after the win do not count in a team or co-op race
         if self.format and self.format.team_racing_mode != RacingMode.INDIVIDUAL and self.win_status == WinStatus.DECLARED:
             return
         for n_idx, node in enumerate(self._racecontext.interface.nodes):
-            if node.self_calibrating:
+            if self.current_heat == RHUtils.HEAT_ID_NONE:  # practice mode
+                enabled_flag = calibration_mode == 3
+            elif self.node_pilots.get(n_idx, RHUtils.PILOT_ID_NONE) == RHUtils.PILOT_ID_NONE:
+                enabled_flag = False
+            else:
+                enabled_flag = calibration_mode == 3 or node.self_calibrating
+            if enabled_flag:
                 result, reason = self._racecontext.calibration.auto_adjust_seat(n_idx, self_calibrating=True)
                 if result:
                     self._racecontext.rhui.emit_current_laps()
@@ -659,10 +664,6 @@ class RHRace():
 
             if self._racecontext.cluster and self._racecontext.cluster.hasSecondaries():
                 self._racecontext.cluster.doClusterRaceStop()
-
-            # Stop ongoing self-calibration
-            for node in self._racecontext.interface.nodes:
-                node.self_calibrating = False
 
         elif self.race_status == RaceStatus.STAGING:
             logger.info('Stopping race during staging')

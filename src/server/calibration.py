@@ -209,9 +209,7 @@ class Calibration:
 
         for seat_index, node in enumerate(self._racecontext.interface.nodes):
             calibration = self.find_best_calibration_values(node, seat_index)
-            if calibration.get('recommend_recalibrate'):
-                if self._racecontext.serverconfig.get_item_int('TIMING', 'calibrationMode') in [1, 3]:
-                    node.self_calibrating = True
+            node.self_calibrating = bool(calibration.get('recommend_recalibrate'))
 
             if node.enter_at_level is not calibration['enter_at_level']:
                 self.set_enter_at_level(seat_index, calibration['enter_at_level'], emit_levels=False)
