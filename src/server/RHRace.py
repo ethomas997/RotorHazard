@@ -272,7 +272,8 @@ class RHRace():
             if self.race_status == RaceStatus.READY: # only initiate staging if ready
                 # common race start events (do early to prevent processing delay when start is called)
 
-                self.schedule(0, silent=True) # Cancel any scheduled races
+                if scheduled_stage_time is None:  # clients keep showing the countdown while a scheduled race is set up
+                    self.schedule(0, silent=True) # Cancel any scheduled races
 
                 self._racecontext.interface.enable_calibration_mode() # Nodes reset triggers on next pass
 
@@ -359,11 +360,6 @@ class RHRace():
                 self.start_token = random.random()
                 self.staging_tones = int(staging_tones)
 
-                if immediate:
-                    self.race_start_thread(self.start_token)
-                else:
-                    gevent.spawn(self.race_start_thread, self.start_token)
-
                 # Announce staging with final parameters
                 eventPayload = {
                     'hide_stage_timer': hide_stage_timer,
@@ -379,13 +375,16 @@ class RHRace():
                     'race_node_colors': self.seat_colors,
                 }
 
-                if self._racecontext.cluster:
-                    splitsData = {}
-                    splitsData['start_time_epoch_ms'] = self._racecontext.race.start_time_epoch_ms
-                    self._racecontext.cluster.emitToSplits('stage_race', splitsData, addTimeCorrFlag=True)
+                # a scheduled race is announced by the start thread, at the lead time before the first tone
+                start_thread_payload = eventPayload if scheduled_stage_time is not None else None
 
-                self._racecontext.events.trigger(Evt.RACE_STAGE, eventPayload)
-                self._racecontext.rhui.emit_race_stage(eventPayload)
+                if immediate:
+                    self.race_start_thread(self.start_token, start_thread_payload)
+                else:
+                    gevent.spawn(self.race_start_thread, self.start_token, start_thread_payload)
+
+                if start_thread_payload is None:
+                    self.announce_stage(eventPayload)
 
                 if request and heat_data and race_format.race_time_sec == 0 and not race_format.unlimited_time:
                     logger.warning("Current race format '{}' specifies an invalid combination of RaceClockMode=FixedTime and TimeDuration=0".\
@@ -396,6 +395,16 @@ class RHRace():
 
             else:
                 logger.info("Attempted to stage race while status is not 'ready'")
+
+    def announce_stage(self, eventPayload):
+        '''Sends the staging parameters to split timers, event handlers and web clients.'''
+        if self._racecontext.cluster:
+            splitsData = {}
+            splitsData['start_time_epoch_ms'] = self._racecontext.race.start_time_epoch_ms
+            self._racecontext.cluster.emitToSplits('stage_race', splitsData, addTimeCorrFlag=True)
+
+        self._racecontext.events.trigger(Evt.RACE_STAGE, eventPayload)
+        self._racecontext.rhui.emit_race_stage(eventPayload)
 
     def set_race_format_time_fields(self, race_format, heat_data):
         if race_format:
@@ -420,7 +429,7 @@ class RHRace():
 
 
     @catchLogExceptionsWrapper
-    def race_start_thread(self, start_token):
+    def race_start_thread(self, start_token, stage_payload=None):
         APP.app_context().push()
         with self._racecontext.rhdata.get_db_session_handle():  # make sure DB session/connection is cleaned up
             # clear any lingering crossings at staging (if node rssi < enterAt)
@@ -464,6 +473,14 @@ class RHRace():
                                     .format(node.index+1, node.current_rssi, node.enter_at_level))
 
             stage_signal_leadtime = float(self._racecontext.serverconfig.get_item('GENERAL', 'SYNC_LEADTIME_SECS'))
+            if stage_payload:
+                delay = self.stage_time_monotonic - stage_signal_leadtime - monotonic()
+                if delay > 0:
+                    gevent.sleep(delay)
+                if self.race_status != RaceStatus.STAGING or self.start_token != start_token:
+                    return
+                self.announce_stage(stage_payload)
+
             # scheduled_at_monotonic carries the exact tone time for consumers that queue output
             for i in range(self.staging_tones):
                 tone_time = self.stage_time_monotonic + i
@@ -638,6 +655,7 @@ class RHRace():
             logger.info('Stopping race during staging')
             self.race_status = RaceStatus.READY # Go back to ready state
             self._racecontext.interface.set_race_status(RaceStatus.READY)
+            self._racecontext.rhui.emit_race_schedule()  # clears countdown if stopped before staging was announced
             self._racecontext.events.trigger(Evt.LAPS_CLEAR)
             self._racecontext.events.trigger(Evt.RACE_ABORT, {
                 'heat_id': self.current_heat,

@@ -435,6 +435,39 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(race.stage_time_monotonic, target + 4)
             self.assertEqual(race.start_time_monotonic, target + 5.5)
 
+    def test_scheduled_stage_announced_at_lead_time(self):
+        self._restore_race_after()
+        race = server.RaceContext.race
+        config = server.RaceContext.serverconfig.config['GENERAL']
+        with mock.patch.dict(config, {'SYNC_LEADTIME_SECS': 0.5}), mock.patch.object(race, 'announce_stage') as announce, \
+                mock.patch.object(server.RaceContext.rhui, 'emit_race_schedule') as emit_schedule:
+            race.schedule(2)
+            emit_schedule.reset_mock()
+            race.check_scheduled_race(race.scheduled_time - 2)
+            self.assertEqual(race.race_status, RaceStatus.STAGING)
+            gevent.sleep(1)
+            # setup is done, but clients still show the countdown
+            announce.assert_not_called()
+            emit_schedule.assert_not_called()
+            gevent.sleep(0.8)
+            announce.assert_called_once()
+
+    def test_scheduled_stage_stopped_before_announced(self):
+        self._restore_race_after()
+        race = server.RaceContext.race
+        config = server.RaceContext.serverconfig.config['GENERAL']
+        with mock.patch.dict(config, {'SYNC_LEADTIME_SECS': 0.5}), mock.patch.object(race, 'announce_stage') as announce, \
+                mock.patch.object(server.RaceContext.rhui, 'emit_race_schedule') as emit_schedule:
+            race.schedule(2)
+            race.check_scheduled_race(race.scheduled_time - 2)
+            gevent.sleep(0.2)
+            emit_schedule.reset_mock()
+            race.stop()
+            emit_schedule.assert_called_once()
+            gevent.sleep(1.8)
+            announce.assert_not_called()
+            self.assertEqual(race.race_status, RaceStatus.READY)
+
     def test_scheduled_stage_waits_for_unfinished_race(self):
         race = server.RaceContext.race
         with mock.patch.object(race, 'stage') as stage, \
