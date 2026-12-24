@@ -455,16 +455,15 @@ class Calibration:
         current_laps = race.node_laps.get(seat_index) or []
         undo = {'start_time': race.start_time_monotonic, 'enter_at': node.enter_at_level, 'exit_at': node.exit_at_level}
         enter_at, exit_at = suggestion.enter_at, suggestion.exit_at
-        if race.race_status == RaceStatus.RACING:
-            if self_calibrating:
-                laps = _replacement_laps(suggestion.laps, current_laps)
-                if laps:
-                    laps = [lap for lap in laps if not lap.get('deleted')]
-                for lap in laps:
-                    logger.debug(lap)
-                self._set_levels(seat_index, enter_at, exit_at)
-                race.replace_laps({'seat': seat_index, 'laps': laps})
-                return True, None
+        if self_calibrating and race.race_status == RaceStatus.RACING:
+            laps = _replacement_laps(suggestion.laps, current_laps)
+            if laps:
+                laps = [lap for lap in laps if not lap.get('deleted')]
+            for lap in laps:
+                logger.debug(lap)
+            self._set_levels(seat_index, enter_at, exit_at)
+            race.replace_laps({'seat': seat_index, 'laps': laps})
+            return True, None
         elif race.race_status == RaceStatus.RACING:
             previous_count = _count_active(current_laps)
             undo['stamps'] = self._recover_laps(seat_index, suggestion.laps, node.history_times)
