@@ -42,7 +42,7 @@ from Node import Node
 from RHUI import UIField, UIFieldType
 from eventmanager import Evt
 from Database import LapSource
-from RHRace import RaceStatus
+from RHRace import RaceStatus, crossings_from_laps
 import frequencies
 import calibration
 
@@ -1337,6 +1337,75 @@ class ServerTest(unittest.TestCase):
 
         race.discard_laps()
 
+    def record_node_laps(self, race, node, *pass_secs):
+        race.node_laps[0] = []
+        for secs in pass_secs:
+            race.add_lap(node, race.start_time_monotonic + secs, LapSource.REALTIME)
+
+    def self_calibrate(self, race, node, history_secs=90, cycles=2):
+        '''Runs self-calibration on seat 0 with the first part of the three-pass history; returns its laps
+           as (seconds, deleted).'''
+        history = [(value, time) for value, time in zip(*three_pass_trace(race.start_time_monotonic))
+                   if time - race.start_time_monotonic <= history_secs]
+        node.history_values, node.history_times = [value for value, _ in history], [time for _, time in history]
+        node.self_calibrating = True
+        for _ in range(cycles):
+            race.runSelfCalibrate()
+        node.self_calibrating = False
+        return [(round(lap.lap_time_stamp / 1000), lap.deleted) for lap in race.node_laps[0]]
+
+    def test_self_calibrate_keeps_deleted_laps(self):
+        self._restore_race_after()
+        self.auto_adjust_heat()
+        race, node = self.start_race_with_lap()
+
+        # a lap deleted by the user stays deleted, and can be restored
+        self.record_node_laps(race, node, 5, 35, 65)
+        self.self_calibrate(race, node)
+        race.delete_lap(0, 1)
+        self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, True), (65, False)])
+        self.assertEqual(round(race.node_laps[0][2].lap_time / 1000), 60)
+        race.restore_deleted_lap(0, 1)
+        self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, False), (65, False)])
+
+        # a duplicate discarded by the timer does not remove the lap it duplicates
+        race.add_lap(node, race.start_time_monotonic + 65.0, LapSource.REALTIME)
+        self.assertTrue(race.node_laps[0][-1].invalid)
+        self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, False), (65, False)])
+
+        # nor does a lower peak discarded just before it
+        self.record_node_laps(race, node, 5, 35, 65)
+        race.node_laps[0].insert(2, crossings_from_laps([{
+            'lap_time_stamp': 64400, 'lap_time': 0, 'lap_time_formatted': '-', 'source': LapSource.REALTIME, 'deleted': True}])[0])
+        self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, False), (64, True), (65, False)])
+
+    def test_self_calibrate_leaves_latest_passes(self):
+        self._restore_race_after()
+        self.auto_adjust_heat()
+        race, node = self.start_race_with_lap()
+        two_laps, three_laps = [(5, False), (35, False)], [(5, False), (35, False), (65, False)]
+
+        # a pass in progress is counted once, by the node, and the levels are set when it ends
+        self.record_node_laps(race, node, 5, 35)
+        node.crossing_flag = True
+        self.assertEqual(self.self_calibrate(race, node, 65), two_laps)
+        self.assertEqual((node.enter_at_level, node.exit_at_level), (120, 115))
+        race.add_lap(node, race.start_time_monotonic + 65.05, LapSource.REALTIME)
+        node.crossing_flag = False
+        gevent.sleep(0.5)
+        self.assertLess(node.enter_at_level, 110)
+        for history_secs in (66, 68, 70, 75):
+            self.assertEqual(self.self_calibrate(race, node, history_secs), three_laps)
+
+        # a lap whose pass is not in the history yet is kept
+        self.record_node_laps(race, node, 5, 35, 65)
+        self.assertEqual(self.self_calibrate(race, node, 63), three_laps)
+
+        # once settled, a missed lap is added and a false one removed
+        self.record_node_laps(race, node, 5, 20, 35)
+        self.assertEqual(self.self_calibrate(race, node, 67), two_laps)
+        self.assertEqual(self.self_calibrate(race, node, 75), three_laps)
+
     def test_replace_laps_keeps_peaks(self):
         self.auto_adjust_heat()
         race, node = self.start_race_with_lap()
@@ -1390,8 +1459,9 @@ class ServerTest(unittest.TestCase):
         # race with the last pass after its 60 s race time
         self.auto_adjust_heat()
         server.RHAPI.race.raceformat = server.RHAPI.db.raceformat_add(name='60 seconds', unlimited_time=0, race_time_sec=60).id
-        race, _ = self.start_race_with_lap()
-        race.node_laps[0] = []
+        race, node = self.start_race_with_lap()
+        self.record_node_laps(race, node, 5, 35, 65)
+        self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, False), (65, False)])
         server.RHAPI.race.stop()
         self.assertEqual(server.RHAPI.race.seat_auto_adjust(0)['lap_count'], 3)
         self.assertEqual([round(lap.lap_time_stamp / 1000) for lap in race.node_laps[0]], [5, 35, 65])

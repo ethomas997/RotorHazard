@@ -456,12 +456,8 @@ class Calibration:
         undo = {'start_time': race.start_time_monotonic, 'enter_at': node.enter_at_level, 'exit_at': node.exit_at_level}
         enter_at, exit_at = suggestion.enter_at, suggestion.exit_at
         if self_calibrating and race.race_status == RaceStatus.RACING:
-            laps = _replacement_laps(suggestion.laps, current_laps)
-            if laps:
-                laps = [lap for lap in laps if not lap.get('deleted')]
-            for lap in laps:
-                logger.debug(lap)
-            self._set_levels(seat_index, enter_at, exit_at)
+            laps = self._self_calibrated_laps(seat_index, suggestion.laps)
+            self._set_levels_after_crossing(seat_index, enter_at, exit_at)
             race.replace_laps({'seat': seat_index, 'laps': laps})
             return True, None
         elif race.race_status == RaceStatus.RACING:
@@ -537,6 +533,37 @@ class Calibration:
             race.insert_lap(seat_index, lap['lap_time_stamp'], LapSource.RECALC, peak_rssi=lap.get('peak_rssi'),
                             update_race_state=(count == len(missed)))
         return [lap['lap_time_stamp'] for lap in missed]
+
+    def _self_calibrated_laps(self, seat_index, suggested_laps):
+        '''The seat's laps in a running race, replaced by the suggested laps plus the manual and API laps. Laps
+           deleted by the user stay deleted, and the latest passes are left to the node.'''
+        race = self._racecontext.race
+        settled_end = self._racecontext.interface.nodes[seat_index].history_times[-1] - AUTO_CAL['LIVE_SETTLE_S']
+        settled_ms = (settled_end - race.start_time_monotonic) * 1000
+        match_ms = AUTO_CAL['HOLESHOT_MATCH_S'] * 1000
+        current_laps = race.node_laps.get(seat_index) or []
+        # laps discarded by the timer are marked invalid or late
+        known_laps = [lap for lap in current_laps if not lap.invalid and not lap.late_lap]
+
+        def is_near(stamp, laps):
+            return any(abs(_lap_value(lap, 'lap_time_stamp') - stamp) <= match_ms for lap in laps)
+
+        def was_deleted(stamp):
+            nearest = min(known_laps, key=lambda lap: abs(lap.lap_time_stamp - stamp), default=None)
+            return nearest is not None and nearest.deleted and is_near(stamp, [nearest])
+
+        settled, latest = [], []
+        for lap in suggested_laps:
+            if not lap['deleted']:
+                (latest if lap.get('open') or lap['crossingEnd'] > settled_end else settled).append(lap)
+        settled = [lap for lap in settled if not was_deleted(lap['lap_time_stamp'])]
+        kept_laps = [lap for lap in known_laps if lap.deleted]
+        # the node's laps for the latest passes
+        kept_laps += [lap for lap in known_laps if not lap.deleted and lap.source not in (LapSource.MANUAL, LapSource.API)
+                      and (lap.lap_time_stamp > settled_ms or is_near(lap.lap_time_stamp, latest))
+                      and not is_near(lap.lap_time_stamp, settled)]
+        laps = [lap for lap in _replacement_laps(settled, current_laps) if not lap['deleted']]
+        return _with_lap_times(laps + _lap_snapshot(kept_laps))
 
     def _lap_summaries(self, seat_index, stamps):
         '''The laps with these time stamps still present, in time stamp order, numbered as the Run page shows them.'''
