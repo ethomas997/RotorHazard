@@ -1399,6 +1399,28 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(seats(1), [])
         self.assertEqual(seats(3), list(range(race.num_nodes)))
 
+    def test_self_calibrate_updates_only_changes(self):
+        self._restore_race_after()
+        self.auto_adjust_heat()
+        race, node = self.start_race_with_lap()
+        self.record_node_laps(race, node, 5, 35)
+        updates = []
+        for event in (Evt.ENTER_AT_LEVEL_SET, Evt.EXIT_AT_LEVEL_SET, Evt.RACE_LAPS_REPLACE):
+            server.RHAPI.events.on(event, lambda args, event=event: updates.append(event), name='test_updates_listener', priority=50)
+            self.addCleanup(server.RHAPI.events.off, event, 'test_updates_listener')
+        def cycle(history_secs):
+            updates.clear()
+            self.self_calibrate(race, node, history_secs, cycles=1)
+            return updates
+
+        # new levels, with the laps unchanged and left as the node recorded them
+        self.assertEqual(sorted(cycle(45)), sorted([Evt.ENTER_AT_LEVEL_SET, Evt.EXIT_AT_LEVEL_SET]))
+        self.assertEqual(cycle(45), [])
+        self.assertEqual([lap.source for lap in race.node_laps[0]], [LapSource.REALTIME] * 2)
+        # a missed lap, with the levels unchanged
+        self.assertEqual(cycle(90), [Evt.RACE_LAPS_REPLACE])
+        self.assertEqual(cycle(90), [])
+
     def test_self_calibrate_keeps_deleted_laps(self):
         self._restore_race_after()
         self.auto_adjust_heat()
@@ -1416,6 +1438,9 @@ class ServerTest(unittest.TestCase):
         # a duplicate discarded by the timer does not remove the lap it duplicates
         race.add_lap(node, race.start_time_monotonic + 65.0, LapSource.REALTIME)
         self.assertTrue(race.node_laps[0][-1].invalid)
+        self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, False), (65, False), (65, True)])
+        # including when the laps are replaced
+        race.node_laps[0].pop(1)
         self.assertEqual(self.self_calibrate(race, node), [(5, False), (35, False), (65, False)])
 
         # nor does a lower peak discarded just before it

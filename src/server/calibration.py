@@ -462,9 +462,13 @@ class Calibration:
         enter_at, exit_at = suggestion.enter_at, suggestion.exit_at
         if self_calibrating and race.race_status == RaceStatus.RACING:
             laps = self._self_calibrated_laps(seat_index, suggestion.laps)
-            self._set_levels_after_crossing(seat_index, enter_at, exit_at)
-            race.replace_laps({'seat': seat_index, 'laps': laps}, update_race_state=_laps_changed(current_laps, laps))
-            return True, None
+            levels_changed = (enter_at, exit_at) != (node.enter_at_level, node.exit_at_level)
+            laps_changed = _laps_changed(current_laps, laps)
+            if levels_changed:
+                self._set_levels_after_crossing(seat_index, enter_at, exit_at)
+            if laps_changed:
+                race.replace_laps({'seat': seat_index, 'laps': laps}, update_race_state=True)
+            return levels_changed or laps_changed, None
         elif race.race_status == RaceStatus.RACING:
             previous_count = _count_active(current_laps)
             undo['stamps'] = self._recover_laps(seat_index, suggestion.laps, node.history_times)

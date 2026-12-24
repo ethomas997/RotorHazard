@@ -554,9 +554,7 @@ class RHRace():
             else:
                 enabled_flag = calibration_mode == 3 or node.self_calibrating
             if enabled_flag:
-                result, reason = self._racecontext.calibration.auto_adjust_seat(n_idx, self_calibrating=True)
-                if result:
-                    self._racecontext.rhui.emit_current_laps()
+                self._racecontext.calibration.auto_adjust_seat(n_idx, self_calibrating=True)
 
     @catchLogExceptionsWrapper
     def race_expire_thread(self, start_token):
